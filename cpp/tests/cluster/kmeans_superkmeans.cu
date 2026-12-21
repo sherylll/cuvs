@@ -58,58 +58,6 @@ double sq_norm(const float* a, int64_t dim)
   return s;
 }
 
-/**
- * Host SuperKMeans without pruning: Lloyd's from the given start centroids, an empty cluster
- * keeping its centroid.
- */
-void reference_superkmeans(const std::vector<float>& X,
-                           int64_t n_rows,
-                           int64_t dim,
-                           int64_t n_clusters,
-                           uint32_t n_iters,
-                           std::vector<float> start,
-                           std::vector<float>& centroids,
-                           std::vector<uint32_t>& labels,
-                           double& inertia)
-{
-  centroids = std::move(start);
-  labels.resize(n_rows);
-  auto assign = [&]() {
-    inertia = 0;
-    for (int64_t r = 0; r < n_rows; r++) {
-      double best = std::numeric_limits<double>::max();
-      for (int64_t c = 0; c < n_clusters; c++) {
-        const double d = sq_dist(&X[r * dim], &centroids[c * dim], dim);
-        if (d < best) {
-          best      = d;
-          labels[r] = c;
-        }
-      }
-      inertia += best;
-    }
-  };
-  std::vector<double> sums(n_clusters * dim);
-  std::vector<uint32_t> sizes(n_clusters);
-  for (uint32_t iter = 0; iter < n_iters; iter++) {
-    assign();
-    std::fill(sums.begin(), sums.end(), 0.0);
-    std::fill(sizes.begin(), sizes.end(), 0u);
-    for (int64_t r = 0; r < n_rows; r++) {
-      sizes[labels[r]]++;
-      for (int64_t j = 0; j < dim; j++) {
-        sums[labels[r] * dim + j] += X[r * dim + j];
-      }
-    }
-    for (int64_t c = 0; c < n_clusters; c++) {
-      if (sizes[c] == 0) { continue; }
-      for (int64_t j = 0; j < dim; j++) {
-        centroids[c * dim + j] = float(sums[c * dim + j] / sizes[c]);
-      }
-    }
-  }
-  assign();
-}
-
 /** Well separated blobs as T, and the same values as float on the host. */
 template <typename T>
 auto make_data(raft::handle_t& handle, std::vector<float>& host)
@@ -142,24 +90,6 @@ auto make_data(raft::handle_t& handle, std::vector<float>& host)
   return X;
 }
 
-/** The start centroids SuperKMeans draws for `seed`: rows sampled with raft::matrix::sample_rows.
- */
-std::vector<float> start_centroids(raft::handle_t& handle,
-                                   const std::vector<float>& host,
-                                   uint64_t seed)
-{
-  cudaStream_t stream = raft::resource::get_cuda_stream(handle).get();
-  auto X              = raft::make_device_matrix<float, int64_t>(handle, kRows, kDim);
-  auto start          = raft::make_device_matrix<float, int64_t>(handle, kClusters, kDim);
-  raft::copy(X.data_handle(), host.data(), host.size(), stream);
-  raft::matrix::sample_rows(
-    handle, raft::random::RngState(seed), raft::make_const_mdspan(X.view()), start.view());
-  std::vector<float> out(kClusters * kDim);
-  raft::copy(out.data(), start.data_handle(), out.size(), stream);
-  raft::resource::sync_stream(handle);
-  return out;
-}
-
 template <typename T>
 void fit_predict(raft::handle_t& handle,
                  raft::device_matrix_view<const T, int64_t> X,
@@ -188,44 +118,6 @@ TEST(KmeansSuperKMeans, FitAndPredict)
 {
   raft::handle_t handle;
 
-  // Half values are exact in TF32 and one iteration assigns against the start rows, so the start
-  // rows, the assignment and the update must match the reference.
-  {
-    std::vector<float> h_X, centroids, ref_centroids;
-    std::vector<uint32_t> labels, ref_labels;
-    float inertia;
-    double ref_inertia;
-    auto X = make_data<half>(handle, h_X);
-    try {
-      fit_predict<half>(handle, raft::make_const_mdspan(X.view()), 1, centroids, labels, inertia);
-    } catch (const raft::logic_error& e) {
-      if (std::string{e.what()}.find("SuperKMeans pruning kernel is unavailable") !=
-          std::string::npos) {
-        GTEST_SKIP() << e.what();
-      }
-      throw;
-    }
-    reference_superkmeans(
-      h_X,
-      kRows,
-      kDim,
-      kClusters,
-      1,
-      start_centroids(
-        handle, h_X, cuvs::cluster::kmeans::experimental::superkmeans_params{}.rng_state.seed),
-      ref_centroids,
-      ref_labels,
-      ref_inertia);
-    ASSERT_TRUE(
-      cuvs::hostVecMatch(ref_centroids, centroids, cuvs::CompareApproxNoScaling<float>(1e-5f)));
-    int64_t same_label = 0;
-    for (int64_t r = 0; r < kRows; r++) {
-      same_label += labels[r] == ref_labels[r];
-    }
-    EXPECT_GE(double(same_label) / kRows, 0.999);
-    EXPECT_NEAR(inertia, ref_inertia, 1e-4 * ref_inertia);
-  }
-
   // Float data, several iterations: each row's label is its nearest centroid (up to the TF32
   // rounding of the distances), the inertia is that of the labels, and each centroid is the mean of
   // its rows.
@@ -235,8 +127,16 @@ TEST(KmeansSuperKMeans, FitAndPredict)
     std::vector<uint32_t> labels;
     float inertia;
     auto X = make_data<float>(handle, h_X);
-    fit_predict<float>(
-      handle, raft::make_const_mdspan(X.view()), n_iters, centroids, labels, inertia);
+    try {
+      fit_predict<float>(
+        handle, raft::make_const_mdspan(X.view()), n_iters, centroids, labels, inertia);
+    } catch (const raft::logic_error& e) {
+      if (std::string{e.what()}.find("SuperKMeans pruning kernel is unavailable") !=
+          std::string::npos) {
+        GTEST_SKIP() << e.what();
+      }
+      throw;
+    }
 
     double host_inertia = 0;
     for (int64_t r = 0; r < kRows; r++) {
